@@ -23,7 +23,7 @@ export interface DesktopFileActions {
    * @param url - HTTP(S) original fetched without credentials.
    * @returns original bytes and response MIME.
    */
-  readClipboardImage(this: void, url: string): Promise<{ bytes: Uint8Array; mediaType: string }>
+  readClipboardImage?(this: void, url: string): Promise<{ bytes: Uint8Array; mediaType: string }>
 }
 /** UI-independent Client file actions. */
 export interface FileActions {

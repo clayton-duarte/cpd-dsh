@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
 import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
 import { MANDATORY_IPC } from '../src/mandatory-update-ipc.ts'
+import { PLATFORM_IPC } from '../src/platform-ipc.ts'
 import { DesktopHostFatalError, DesktopHostUncleanExitError } from '../src/host-process.ts'
 import { en, zh } from '../src/locale.ts'
 import { DesktopUpdatePreparationError } from '../src/update-error.ts'
@@ -184,6 +185,8 @@ const harness = await vi.hoisted(async () => {
     getVersion: () => '1.0.0',
     getAppPath: (): string => 'desktop-test-app',
     setAppLogsPath: vi.fn(),
+    setPath: vi.fn(),
+    commandLine: { appendSwitch: vi.fn() },
     getPath: vi.fn<(name: string) => string>(),
     setAboutPanelOptions: vi.fn<(options: Electron.AboutPanelOptionsOptions) => void>(),
     requestSingleInstanceLock: () => true,
@@ -224,11 +227,14 @@ const harness = await vi.hoisted(async () => {
   const backgroundNotice = { close: vi.fn((hide: () => void) => { hide() }), dispose: vi.fn(), markerPath: undefined as string | undefined }
   const shellDialog = { isOpen: false, focus: vi.fn() }
   return {
+    enforceCpdPolicy: false,
     failWindow(error: Error) { windowFailure = error },
     windows, views, hosts, handlers, app, FakeWindow, FakeView, FakeHost, powerMonitor, nativeTheme,
     readAnalyticsPolicy, analytics, watchAccount, downloadReporter,
     trays, FakeTray, backgroundNotice, shellDialog,
     menu, popup, socketHeaders: vi.fn(), connectWelcome: vi.fn(), removeLegacyHostCookies: vi.fn(async () => {}), hostCookies: {},
+    rendererRequest: vi.fn<(listener: (details: { url: string; webContentsId?: number },
+      respond: (result: { cancel: boolean }) => void) => void) => void>(),
     loginShell, readLoginShell, updateCheck, updateDownload, updateInstall,
     platformDispose,
     platformCloseAndWait,
@@ -323,13 +329,22 @@ vi.mock('electron', () => ({
   Menu: { setApplicationMenu: harness.menu.setApplicationMenu, buildFromTemplate: harness.menu },
   session: { defaultSession: {
     on: vi.fn(), cookies: harness.hostCookies,
-    setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: harness.socketHeaders },
+    setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), setProxy: vi.fn(async () => {}),
+    webRequest: { onBeforeSendHeaders: harness.socketHeaders, onBeforeRequest: harness.rendererRequest },
   } },
   protocol: { registerSchemesAsPrivileged: vi.fn(), handle: harness.protocolHandle },
   powerMonitor: harness.powerMonitor,
   Tray: harness.FakeTray,
   nativeImage: { createFromPath: (path: string) => ({ path }) },
 }))
+vi.mock('../src/cpd-runtime-policy.ts', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/cpd-runtime-policy.ts')>()
+  return {
+    ...original,
+    desktopUpdatesEnabled: () => harness.enforceCpdPolicy ? original.desktopUpdatesEnabled() : true,
+    desktopNetworkRestricted: () => harness.enforceCpdPolicy && original.desktopNetworkRestricted(),
+  }
+})
 vi.mock('../src/background-notice.ts', () => ({ DesktopBackgroundNotice: class {
   constructor(options: { markerPath: string }) { harness.backgroundNotice.markerPath = options.markerPath }
   readonly close = harness.backgroundNotice.close
@@ -460,6 +475,7 @@ beforeEach(() => {
   testAuth.login.mockResolvedValue('cancelled')
   vi.useFakeTimers()
   harness.reset()
+  harness.enforceCpdPolicy = false
   const userData = mkdtempSync(join(tmpdir(), 'dsh-main-user-data-'))
   onTestFinished(() => { rmSync(userData, { recursive: true, force: true }) })
   harness.app.getPath.mockImplementation(name => name === 'userData' ? userData : join(userData, `desktop-test-${name}`))
@@ -3101,4 +3117,66 @@ it('opens a keyless Desktop workspace without watching the vendor account or req
   expect(harness.watchAccount).not.toHaveBeenCalled()
   expect(harness.readAnalyticsPolicy).not.toHaveBeenCalled()
   expect(harness.analytics).not.toHaveBeenCalled()
+})
+
+it.each([true, false])('CPD rejects background and user-initiated vendor surfaces (packaged=%s)', async (packaged) => {
+  harness.enforceCpdPolicy = true
+  harness.app.isPackaged = packaged
+  vi.stubGlobal('process', { ...process, platform: 'darwin' })
+  vi.stubEnv('DEEPSEEK_API_KEY', 'synthetic-not-a-key')
+  vi.stubEnv('DSH_DESKTOP_MANDATORY_UPDATE_CONFIG', 'not JSON')
+  vi.stubEnv('DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS', 'not a number')
+  harness.embeddedPolicy = { origin: 'https://policy.invalid', allowedPageOrigins: ['https://pages.invalid'] }
+  configureTestAuthPopup(true)
+  const external = vi.fn<typeof fetch>(async () => { throw new Error('unexpected global fetch') })
+  vi.stubGlobal('fetch', external)
+
+  await import('../src/main.ts')
+  await harness.preparing.promise
+  harness.prepared.resolve()
+  await harness.hostStarted.promise
+  const host = harness.hosts[0]!
+  host.ready.resolve()
+  await invoke(DESKTOP_IPC.boot)
+  const window = harness.windows[0]!
+  window.emit('focus')
+  harness.powerMonitor.emit('resume')
+  await vi.advanceTimersByTimeAsync(700_000)
+
+  expect(harness.app.setPath).toHaveBeenCalledWith('sessionData', join(harness.app.getPath('userData'), 'cpd-local', 'chromium'))
+  expect(host.environment).toMatchObject({ DSH_CPD_OFFLINE: '1', DSH_TELEMETRY_DISABLED: '1',
+    DSH_HOME: join(harness.app.getPath('userData'), 'cpd-local', 'harness') })
+  expect(host.environment).not.toHaveProperty('DEEPSEEK_API_KEY')
+  expect(harness.loginShell).not.toHaveBeenCalled()
+  expect(window.options).toMatchObject({ webPreferences: { webviewTag: false } })
+  const navigate = { preventDefault: vi.fn() }
+  window.webContents.emit('will-navigate', navigate, 'https://operator-fixture.invalid/')
+  expect(navigate.preventDefault).toHaveBeenCalledOnce()
+  expect(harness.openExternal).not.toHaveBeenCalled()
+
+  const request = harness.rendererRequest.mock.calls[0]![0]
+  const testRequest = (url: string, webContentsId?: number) => {
+    const report = vi.fn()
+    request({ url, ...(webContentsId === undefined ? {} : { webContentsId }) }, report)
+    return report
+  }
+  expect(testRequest('https://operator-fixture.invalid/', window.webContents.id)).toHaveBeenCalledWith({ cancel: true })
+  expect(testRequest('ws://127.0.0.1:3081/', window.webContents.id)).toHaveBeenCalledWith({ cancel: true })
+  expect(testRequest('ws://127.0.0.1:3080/', 1)).toHaveBeenCalledWith({ cancel: true })
+  expect(testRequest('ws://127.0.0.1:3080/', window.webContents.id)).toHaveBeenCalledWith({ cancel: false })
+  expect(testRequest('dsh-app://app/')).toHaveBeenCalledWith({ cancel: false })
+
+  const unavailable = [DESKTOP_IPC.updatesChannelGet, DESKTOP_IPC.updatesChannelSet, DESKTOP_IPC.updatesStatus, DESKTOP_IPC.updatesOpen,
+    DESKTOP_IPC.onboardingApiKey, DESKTOP_IPC.browserAcquire, DESKTOP_IPC.clipboardImageRead, DESKTOP_IPC.deviceInfo,
+    PLATFORM_IPC.open, MANDATORY_IPC.action]
+  expect(unavailable.filter(channel => harness.handlers.has(channel))).toEqual([])
+  expect(() => invoke(DESKTOP_IPC.fileSave, 'app', { url: 'https://download.invalid/fixture.png', mode: 'download' }))
+    .toThrow('External file sources are unavailable')
+  expect(applicationMenuItems().map(item => item.label)).not.toContain(en.checkUpdatesMenu)
+  expect(applicationMenuItems().map(item => item.label)).not.toContain(en.cliCommandMenu)
+  expect(applicationMenuItems().filter(item => item.role === 'toggleDevTools')).toEqual([])
+  expect(harness.updateCheck).not.toHaveBeenCalled()
+  expect(harness.downloadReporter).not.toHaveBeenCalled()
+  expect(testAuth.login).not.toHaveBeenCalled()
+  expect(external).not.toHaveBeenCalled()
 })

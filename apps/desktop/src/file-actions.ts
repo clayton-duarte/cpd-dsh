@@ -28,9 +28,11 @@ function saveRequest(value: unknown): { url: URL; name?: string; mediaType?: str
  * Install trusted-window original-file operations.
  * @param assertOwner - rejects shell pages, subframes, and unowned windows.
  * @param hostUrl - current application Host excluded from image reads.
+ * @param allowExternal - whether network file sources and the Node clipboard fetch are available.
  */
 export function installFileActions(
   assertOwner: (event: IpcMainInvokeEvent) => BrowserWindow, hostUrl: () => string | undefined = () => undefined,
+  allowExternal = true,
 ): void {
   const timeoutMs = resolveDurationMs(process.env, 'DSH_DESKTOP_IMAGE_READ_TIMEOUT_MS', 30_000)
   const maxBytes = Number(process.env.DSH_DESKTOP_IMAGE_READ_MAX_BYTES ?? 64 * 1024 * 1024)
@@ -100,6 +102,7 @@ export function installFileActions(
   ipcMain.handle(DESKTOP_IPC.fileSave, (event, value: unknown): Promise<FileSaveResult> => {
     const owner = assertOwner(event)
     const request = saveRequest(value)
+    if (!allowExternal && ['https:', 'http:'].includes(request.url.protocol)) throw new Error('External file sources are unavailable')
     // Fragments do not change the fetched resource; each native request has its own completion identity.
     request.url.hash = `dsh-download=${randomUUID()}`
     const url = request.url.href
@@ -133,6 +136,7 @@ export function installFileActions(
       catch (error) { finish(error instanceof Error ? error : new Error('File download unavailable')) }
     })
   })
+  if (!allowExternal) return
   ipcMain.handle(DESKTOP_IPC.clipboardImageRead, async (event, value: unknown) => {
     const owner = assertOwner(event)
     if (typeof value !== 'string') throw new Error('Invalid image URL')

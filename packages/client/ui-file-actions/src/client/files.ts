@@ -25,8 +25,9 @@ export class BrowserFileActions implements FileActions {
     if (source.read !== undefined) return source.read(this.lifetime.signal)
     const url = new URL(source.url)
     if (!['http:', 'https:', 'blob:', 'data:', 'dsh-app:'].includes(url.protocol)) throw new Error('Unsupported file source')
-    if (this.desktop !== undefined && ['http:', 'https:'].includes(url.protocol) && url.origin !== location.origin) {
-      const content = await this.desktop.readClipboardImage(url.href)
+    const readClipboardImage = this.desktop?.readClipboardImage
+    if (readClipboardImage !== undefined && ['http:', 'https:'].includes(url.protocol) && url.origin !== location.origin) {
+      const content = await readClipboardImage(url.href)
       this.lifetime.signal.throwIfAborted()
       return new Blob([new Uint8Array(content.bytes)], { type: content.mediaType || source.mediaType || '' })
     }

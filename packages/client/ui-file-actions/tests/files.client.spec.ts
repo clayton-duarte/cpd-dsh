@@ -231,7 +231,7 @@ it('lets Chromium name URL-only downloads and keeps authorized MIME when no name
 it('rejects unsupported clipboard sources and uses suggested MIME when a remote response has none', async () => {
   const bridge = native(), actions = new BrowserFileActions(bridge)
   const write = vi.spyOn(navigator.clipboard, 'write')
-  vi.mocked(bridge.readClipboardImage).mockResolvedValue({ bytes: new Uint8Array([1, 2]), mediaType: '' })
+  vi.mocked(bridge.readClipboardImage!).mockResolvedValue({ bytes: new Uint8Array([1, 2]), mediaType: '' })
   fakeImage(1, 1)
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as never)
   vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((callback) => { callback(new Blob(['PNG'], { type: 'image/png' })) })

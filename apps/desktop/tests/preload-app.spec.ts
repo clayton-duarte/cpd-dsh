@@ -10,14 +10,26 @@ const electron = vi.hoisted(() => ({
   contextBridge: { exposeInMainWorld: vi.fn() },
   ipcRenderer: { invoke: vi.fn(), on: vi.fn(), off: vi.fn(), send: vi.fn() },
   webUtils: { getPathForFile: vi.fn() },
+  enforceCpdPolicy: false,
 }))
 vi.mock('electron', () => electron)
 vi.mock('../src/preload-platform.ts', () => ({ markDocumentPlatform: vi.fn(), syncWindowFullscreen: vi.fn() }))
 vi.mock('../src/preload-theme.ts', () => ({ syncNativeTheme: vi.fn() }))
 vi.mock('../src/preload-windows.ts', () => ({ syncWindowsAppearance: vi.fn() }))
 vi.mock('../src/preload-mandatory-overlay.ts', () => ({ installMandatoryUpdateOverlay: vi.fn() }))
+vi.mock('../src/cpd-runtime-policy.ts', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/cpd-runtime-policy.ts')>()
+  return {
+    ...original,
+    desktopUpdatesEnabled: () => electron.enforceCpdPolicy ? original.desktopUpdatesEnabled() : true,
+    desktopNetworkRestricted: () => electron.enforceCpdPolicy && original.desktopNetworkRestricted(),
+  }
+})
 
-beforeEach(() => { vi.stubGlobal('process', { ...process, isMainFrame: true }) })
+beforeEach(() => {
+  electron.enforceCpdPolicy = false
+  vi.stubGlobal('process', { ...process, isMainFrame: true })
+})
 afterEach(() => { document.body.replaceChildren(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.clearAllMocks(); vi.resetModules() })
 
 it('reads only native login API-key presence through the onboarding bridge', async () => {
@@ -44,7 +56,7 @@ it('routes original-file requests through the trusted application bridge', async
   const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
   const request = { url: 'https://images.example/original.gif', name: 'image.gif', mode: 'download' as const }
   await api.fileActions.save(request)
-  await api.fileActions.readClipboardImage('https://images.example/original.gif')
+  await api.fileActions.readClipboardImage!('https://images.example/original.gif')
   expect(electron.ipcRenderer.invoke.mock.calls).toEqual([
     [DESKTOP_IPC.fileSave, request],
     [DESKTOP_IPC.clipboardImageRead, 'https://images.example/original.gif'],
@@ -55,20 +67,34 @@ it('limits product documents to update status and a native confirmation action',
   vi.stubGlobal('location', new URL('dsh-app://app/index.html'))
   await import('../src/preload-app.ts')
   const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
-  await api.updates.status()
-  await api.updates.open()
+  await api.updates!.status()
+  await api.updates!.open()
   expect(electron.ipcRenderer.invoke.mock.calls).toEqual([[DESKTOP_IPC.updatesStatus], [DESKTOP_IPC.updatesOpen]])
   expect(api).not.toHaveProperty('plugins')
   expect(api).not.toHaveProperty('backend')
   expect(api.updates).not.toHaveProperty('install')
   const listener = vi.fn()
-  const dispose = api.updates.subscribe(listener)
+  const dispose = api.updates!.subscribe(listener)
   const handler = electron.ipcRenderer.on.mock.calls.find(([channel]) => channel === DESKTOP_IPC.updatesPresentation)?.[1] as
     (event: unknown, state: unknown) => void
   handler({}, { visible: false })
   expect(listener).toHaveBeenCalledWith({ visible: false })
   dispose()
   expect(electron.ipcRenderer.off).toHaveBeenCalledWith(DESKTOP_IPC.updatesPresentation, handler)
+})
+
+it('does not expose CPD updater, device, browser, or vendor onboarding bridges', async () => {
+  electron.enforceCpdPolicy = true
+  vi.stubGlobal('location', new URL('dsh-app://app/'))
+  await import('../src/preload-app.ts')
+  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
+  for (const key of ['updates', 'browser', 'deviceInfo', 'fileActions.readClipboardImage']) expect(api).not.toHaveProperty(key)
+  const exposed = electron.contextBridge.exposeInMainWorld.mock.calls.map(([name]) => String(name))
+  expect(exposed).not.toContain('dshOnboarding')
+  expect(exposed).not.toContain('dshPlatform')
+  expect(exposed).toContain('dshDesktopBoot')
+  expect(installMandatoryUpdateOverlay).not.toHaveBeenCalled()
+  expect(electron.ipcRenderer.invoke).not.toHaveBeenCalled()
 })
 
 it.each(['dsh-app://shell/plugin-manager.html', 'dsh-app://other/index.html', 'https://shell/startup.html', 'http://example.com/'])('exposes only the carrier marker to %s', async (url) => {
@@ -84,7 +110,7 @@ it('reads the local machine description only from the application main frame', a
   electron.ipcRenderer.invoke.mockResolvedValue(description)
   await import('../src/preload-app.ts')
   const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
-  await expect(api.deviceInfo()).resolves.toBe(description)
+  await expect(api.deviceInfo!()).resolves.toBe(description)
   expect(electron.ipcRenderer.invoke).toHaveBeenCalledExactlyOnceWith(DESKTOP_IPC.deviceInfo)
   vi.resetModules()
   electron.contextBridge.exposeInMainWorld.mockClear()
@@ -298,11 +324,11 @@ it('exposes channel choices and scoped subscriptions without exposing updater ob
   vi.stubGlobal('location', new URL('dsh-app://app/index.html'))
   await import('../src/preload-app.ts')
   const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')?.[1] as DshDesktopProductApi
-  await api.updates.channels.get()
-  await api.updates.channels.set('stable')
+  await api.updates!.channels.get()
+  await api.updates!.channels.set('stable')
   expect(electron.ipcRenderer.invoke.mock.calls).toEqual([[DESKTOP_IPC.updatesChannelGet], [DESKTOP_IPC.updatesChannelSet, 'stable']])
   const listener = vi.fn()
-  const dispose = api.updates.channels.subscribe(listener)
+  const dispose = api.updates!.channels.subscribe(listener)
   const handler = electron.ipcRenderer.on.mock.calls.find(([channel]) => channel === DESKTOP_IPC.updatesChannelChanged)?.[1] as
     (event: unknown, state: unknown) => void
   const state = { channel: 'stable', packagedChannel: 'nightly', changing: false }

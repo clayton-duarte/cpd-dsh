@@ -11,6 +11,10 @@ import { desktopClientMetadata } from '../src/client-metadata.ts'
 import { connectDesktopWelcome, type DesktopWelcomeBackend } from '../src/welcome-backend.ts'
 import { authenticateWebHost } from '../src/web-document.ts'
 import { builtHost, prepareDesktopHome } from './harness.ts'
+import { cpdDataPaths, cpdHostEnvironment, cpdHostLaunch } from '../src/cpd-network.ts'
+import { fetchCpdHost } from '../src/cpd-loopback-fetch.ts'
+import { resolveDesktopPaths } from '../src/paths.ts'
+import { DesktopProjectManager } from '../src/project-manager.ts'
 
 afterEach(() => { vi.unstubAllEnvs() })
 
@@ -74,6 +78,41 @@ async function mockPlatform() {
 }
 
 describe.skipIf(!existsSync(builtHost))('built Desktop provider configuration', () => {
+  it('starts the CPD offline Host without loading the old home or publishing vendor controls', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cpd-offline-host-'))
+    let host: DesktopHostProcess | undefined
+    try {
+      const { home: legacy, project } = await prepareDesktopHome(root)
+      const data = cpdDataPaths(root)
+      const paths = resolveDesktopPaths(data.harness)
+      writeFileSync(join(legacy, 'cordis.patch.yml'), '[INVALID LEGACY CONFIG')
+      await new DesktopProjectManager(paths, { dsh: project }).applyRelease()
+      // Linux CI checks composition only; macOS also uses the actual production command prefix.
+      const launch = process.platform === 'darwin' ? cpdHostLaunch(process.platform, process.execPath) : undefined
+      host = new DesktopHostProcess(process.execPath, project, paths.profile, undefined,
+        { ...cpdHostEnvironment(data, process.env), DSH_CLIENT_VERSION: '1.2.3' }, undefined,
+        undefined, undefined, undefined, undefined, launch)
+      const { url, injections } = await host.start()
+      const cookie = await authenticateWebHost(url, fetchCpdHost)
+      const rpcId = randomUUID()
+      const catalog = await fetchCpdHost(new URL('/api/llm/listConfigurableProviders', url), {
+        method: 'POST', headers: { 'content-type': 'application/json', cookie },
+        body: JSON.stringify({ type: 'client-request', rpcId, method: 'llm/listConfigurableProviders', payload: { args: {} } }),
+      })
+      expect(await catalog.json()).toMatchObject({ rpcId, result: { ok: true, value: [] } })
+      const published = JSON.stringify(injections)
+      expect(published).toContain('"id":"@deepseek-ai/dsh-client-ui-settings-general"')
+      for (const id of ['ui-settings-account', 'ui-message-feedback', 'ui-sidebar-browser', 'ui-settings-models',
+        'ui-settings-web-search', 'ui-plugin-manager', 'ui-model-selection', 'ui-open-in-app', 'ui-entry-customization']) {
+        expect(published.includes(`"id":"@deepseek-ai/dsh-client-${id}"`), id).toBe(false)
+      }
+      expect(readFileSync(join(legacy, 'cordis.patch.yml'), 'utf8')).toBe('[INVALID LEGACY CONFIG')
+    } finally {
+      await host?.stop()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('starts with no vendor provider and retains a newly configured generic provider across Host restarts', async () => {
     const root = mkdtempSync(join(tmpdir(), 'cpd-desktop-provider-'))
     let host: DesktopHostProcess | undefined

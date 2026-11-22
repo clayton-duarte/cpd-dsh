@@ -93,7 +93,7 @@ export interface DesktopUpdatePresentation {
 export interface DshDesktopProductApi {
   readonly fileActions: DesktopFileActions
   readonly protocolVersion: 1
-  readonly browser: DesktopBrowserBridge
+  readonly browser?: DesktopBrowserBridge
   readonly fileDrag: DesktopFileDrag
   readonly keyboard: DesktopKeyboardApi
   readonly shortcuts: DesktopShortcutsApi
@@ -101,8 +101,8 @@ export interface DshDesktopProductApi {
    * Local machine description for the feedback questionnaire.
    * @returns `name=value` fields separated by `; `, with no hostname, user name, or serial number.
    */
-  deviceInfo(): Promise<string>
-  readonly updates: {
+  deviceInfo?(): Promise<string>
+  readonly updates?: {
     readonly channels: DesktopChannelBridge
     status(): Promise<DesktopUpdatePresentation>
     open(): Promise<void>

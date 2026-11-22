@@ -37,6 +37,8 @@ jobs:
         run: |
           test "$(node -p process.arch)" = arm64
           pnpm install --frozen-lockfile
+      - name: Check macOS Host socket policy
+        run: pnpm exec vitest run apps/desktop/tests/cpd-runtime-policy.spec.ts --retry=0
       - name: Package ad-hoc signed app in an unsigned DMG
         env:
           DSH_GATE_CONCURRENCY: '1'

@@ -41,14 +41,18 @@ jobs:
             packages/bundle/base/tests/base.spec.ts \
             packages/bundle/sdk-minimal/tests/sdk-minimal.spec.ts \
             packages/bundle/web-app/tests/no-product-telemetry.spec.ts \
+            apps/desktop/tests/cpd-runtime-policy.spec.ts \
             apps/desktop/tests/desktop-package-environment.spec.ts \
             apps/desktop/tests/main-startup.spec.ts \
+            apps/desktop/tests/preload-app.spec.ts \
             apps/desktop/tests/macos-signature.spec.ts \
             apps/desktop/tests/package-target.spec.ts \
             packages/client/ui-brand-official/tests/browser-plugin.client.spec.tsx \
             packages/client/ui-settings-general/tests/settings-root.client.spec.tsx
       - name: Check the keyless Desktop provider defaults
-        run: pnpm exec vitest run --config vitest.e2e.config.ts apps/desktop/tests/welcome-flow.e2e.ts -t 'no vendor provider' --retry=0
+        run: pnpm exec vitest run --config vitest.e2e.config.ts apps/desktop/tests/welcome-flow.e2e.ts -t 'no vendor provider|CPD offline Host' --retry=0
+      - name: Check the built Desktop preload
+        run: pnpm exec vitest run --config vitest.e2e.config.ts apps/desktop/tests/preload.e2e.ts --retry=0
       - name: Check English PR guidance
         run: node --test --test-name-pattern="pull request template aligned" .github/issue-management/policy.test.mjs
 

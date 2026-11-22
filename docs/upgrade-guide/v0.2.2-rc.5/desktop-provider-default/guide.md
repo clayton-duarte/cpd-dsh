@@ -1,19 +1,18 @@
 ---
 kind: upgrade-guide
-description: Desktop no longer enables the built-in DeepSeek model routes or selects a default model for a fresh profile.
+description: CPD Desktop uses separate local state and does not expose in-app updates or model providers.
 ---
 
-# Desktop model providers
+# CPD Desktop local workspace
 
 English | [中文](guide.zh.md)
 
 ## Change
 
-Desktop opens directly to the workspace without the DeepSeek sign-in or API-key setup screen. It no longer enables `deepseek-official` or `deepseek-account` by default. Existing generic providers, saved selections, and credential records stay on disk.
+CPD Desktop opens directly to the workspace. It does not expose in-app updates, account sign-in, or model provider configuration. Its new roots under `userData/cpd-local` do not import the previous Harness or browser state; those files remain on disk.
 
 ## Migration
 
-1. Open **More → Settings → Models**. If your provider is already listed, keep its existing configuration. Otherwise, choose **Add model provider** and configure the provider you want to use.
-2. Choose an available model in the composer. If a session previously used one of the disabled routes, select an available model for that session before sending a new message.
-
-To keep using an existing official API-key route, explicitly enable the `llm-deepseek` row with `disabled: false` in `$DSH_HOME/profiles/desktop/cordis.patch.yml`. Restart Desktop, confirm **DeepSeek** appears in **Settings → Models**, and select its model in the composer. This does not restore account sign-in.
+1. Keep prior settings, credentials, and browser files in place. Do not copy them into `userData/cpd-local`.
+2. After your administrator approves the build, open CPD and confirm that **About CPD** shows its version and that the application menu and **Settings → General** have no update actions.
+3. Use the external GitHub release process only as authorized by your administrator. Follow the [CPD runtime qualification policy](../../../../FORK_POLICY.md#desktop-privacy-and-release-qualification) before use on a company machine.

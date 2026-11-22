@@ -6,6 +6,7 @@ import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-
 import { DesktopUpdateSettings } from './update-settings.ts'
 import { isDesktopUpdateChannel } from './settings-file.ts'
 import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
+import { mkdirSync } from 'node:fs'
 import { access, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -38,7 +39,7 @@ import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLoc
 import type { DesktopMessages } from './locale.ts'
 import { claimDesktopSingleInstance } from './single-instance.ts'
 import { desktopUpdateChannel } from './update-channel.ts'
-import { DesktopUpdateCoordinator } from './update-coordinator.ts'
+import type { DesktopUpdateCoordinator } from './update-coordinator.ts'
 import { prepareDesktopUpdateWindow } from './update-window.ts'
 import { DesktopCommandManager } from './command-management.ts'
 import { serveWebDocument, authenticateWebHost, forwardWebRequest, removeLegacyHostCookies } from './web-document.ts'
@@ -67,6 +68,13 @@ import { DesktopUpdateOverlays } from './update-overlay.ts'
 import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { DesktopTray } from './tray.ts'
 import { DesktopBackgroundNotice } from './background-notice.ts'
+import { desktopNetworkRestricted, desktopUpdatesEnabled } from './cpd-runtime-policy.ts'
+import { cpdDataPaths, cpdHostEnvironment, cpdHostLaunch, isCpdHostUrl, isCpdRendererRequestAllowed } from './cpd-network.ts'
+import { fetchCpdHost } from './cpd-loopback-fetch.ts'
+
+const restrictExternalNetwork = desktopNetworkRestricted()
+const isolatedData = restrictExternalNetwork ? cpdDataPaths(app.getPath('userData')) : undefined
+const shellData = isolatedData?.home ?? app.getPath('userData')
 
 let focusPrimaryWindow = (): void => {}
 let stopForRecovery = async (): Promise<void> => { await stopOperationReports() }
@@ -76,7 +84,7 @@ let shuttingDown = false
  * development restart command. The installer handoff has its own before-quit branch.
  */
 let skipQuitConfirmation = false
-let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('userData'))
+let windowsLanguage: string | undefined = readDesktopLocaleCache(shellData)
 /**
  * Whether the backend has reached ready: false until the first ready, back to
  * false when a restart returns it to starting, frozen during shutdown so a
@@ -88,7 +96,7 @@ const rendererConsole = new RendererConsoleTail()
 
 // Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
 // set before ready so the first fatal report already resolves under it.
-app.setAppLogsPath()
+app.setAppLogsPath(isolatedData === undefined ? undefined : join(isolatedData.home, 'logs'))
 
 function currentDesktopLocale(): ReturnType<typeof resolveDesktopLocale> {
   return resolveDesktopLocale(windowsLanguage ?? app.getLocale())
@@ -103,7 +111,7 @@ const recovery = new DesktopFatalRecovery({
   show: options => dialog.showMessageBox(options),
   stop: () => { shuttingDown = true; return stopForRecovery() },
   disablePlugins: async () => {
-    const manager = new DesktopProjectManager(resolveDesktopPaths(), runtimeResources())
+    const manager = new DesktopProjectManager(resolveDesktopPaths(isolatedData?.harness), runtimeResources())
     const backupPath = await manager.disableAllPlugins()
     console.info('Desktop profile recovery completed:', { profilePatchBackup: backupPath ?? null, homePatch: 'unchanged' })
   },
@@ -157,7 +165,7 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
   void report.then((path) => {
     if (path !== undefined && operationReportJob === undefined && !shuttingDown && !operationReportsStopping) {
       operationReportAbort = new AbortController()
-      operationReportJob = runOperationReportJob({ reportPath: path, directory: join(app.getPath('userData'), 'plugin-operations'),
+      operationReportJob = runOperationReportJob({ reportPath: path, directory: join(shellData, 'plugin-operations'),
         limits: { bytes: 64 * 1024, recordBytes: 4096, records: 100, outputBytes: 64 * 1024 },
         journal: operationJournal?.status() ?? null,
       }, { timeoutMs: 500, cancellationGraceMs: 100 }, operationReportAbort.signal)
@@ -273,12 +281,12 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
-      webviewTag: primary,
-      devTools: true,
+      webviewTag: primary && !restrictExternalNetwork,
+      devTools: !restrictExternalNetwork,
     },
   })
   window.webContents.setWindowOpenHandler(({ url }) => {
-    if (['http:', 'https:'].includes(new URL(url).protocol)) void shell.openExternal(url)
+    if (!restrictExternalNetwork && ['http:', 'https:'].includes(new URL(url).protocol)) void shell.openExternal(url)
     return { action: 'deny' }
   })
   if (process.platform === 'darwin' || process.platform === 'win32') {
@@ -351,22 +359,25 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
   window.webContents.on('will-navigate', (event, url) => {
     const destination = new URL(url)
     const current = new URL(window.webContents.getURL())
-    if (destination.protocol !== `${SCHEME}:`
-      && !(destination.protocol === 'http:' && destination.origin === current.origin)) {
+    const allowed = restrictExternalNetwork
+      ? destination.protocol === `${SCHEME}:` && destination.hostname === current.hostname
+      : destination.protocol === `${SCHEME}:` || (destination.protocol === 'http:' && destination.origin === current.origin)
+    if (!allowed) {
       event.preventDefault()
-      if (['http:', 'https:'].includes(destination.protocol)) void shell.openExternal(url)
+      if (!restrictExternalNetwork && ['http:', 'https:'].includes(destination.protocol)) void shell.openExternal(url)
     }
   })
   return window
 }
 
 async function main(): Promise<void> {
-  const desktopSettings = await readDesktopSettings(app.getPath('userData'))
+  const updatesEnabled = desktopUpdatesEnabled()
+  const desktopSettings = updatesEnabled ? await readDesktopSettings(app.getPath('userData')) : undefined
   void pruneCrashReports(app.getPath('logs'))
-  const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
+  const journalDirectory = updatesEnabled ? process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR : undefined
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
   const resources = runtimeResources()
-  const paths = resolveDesktopPaths()
+  const paths = resolveDesktopPaths(isolatedData?.harness)
   const development = !app.isPackaged
   const primaryRuntime = development
     ? developmentPrimaryRuntime()
@@ -377,12 +388,13 @@ async function main(): Promise<void> {
   const loginShellRead = new AbortController()
   // The probe runs in its own process group, which outlives Desktop unless the read is aborted.
   app.on('will-quit', () => { loginShellRead.abort() })
-  const loginShell = readDesktopLoginShellEnvironment(process.env, resolveDesktopLoginShellConfig(process.env), {
-    signal: loginShellRead.signal,
-  }).then((result) => {
-    for (const failure of result.failures) console.warn(`desktop login shell: ${failure.shell} failed (${failure.reason})`)
-    return result.environment
-  })
+  const loginShell = isolatedData !== undefined ? Promise.resolve(cpdHostEnvironment(isolatedData, process.env))
+    : readDesktopLoginShellEnvironment(process.env, resolveDesktopLoginShellConfig(process.env), {
+      signal: loginShellRead.signal,
+    }).then((result) => {
+      for (const failure of result.failures) console.warn(`desktop login shell: ${failure.shell} failed (${failure.reason})`)
+      return result.environment
+    })
   let hostEnvironment: NodeJS.ProcessEnv = process.env
   const prepareHostEnvironment = async (): Promise<void> => { hostEnvironment = await loginShell }
   let quitting = false
@@ -410,7 +422,7 @@ async function main(): Promise<void> {
   }
   let enteredWorkspace = false
   // NSIS passes --updated when it launches the application after installation.
-  let raiseAfterUpdate = process.platform === 'win32' && process.argv.includes('--updated')
+  let raiseAfterUpdate = updatesEnabled && process.platform === 'win32' && process.argv.includes('--updated')
   let shellInstallerOwnsQuit = false
   let requireCleanStop = false
   let updateStoppedHost = false
@@ -468,9 +480,10 @@ async function main(): Promise<void> {
   })
   const appPreload = fileURLToPath(new URL('./preload-app.cjs', import.meta.url))
   const applicationUrl = `${SCHEME}://app/`
+  const fetchHost = restrictExternalNetwork ? fetchCpdHost : undefined
   let hostUrl: string | undefined
   let hostCookie: string | undefined
-  const browserGuests = new DesktopBrowserGuests(() => hostUrl)
+  const browserGuests = restrictExternalNetwork ? undefined : new DesktopBrowserGuests(() => hostUrl)
   let injections: readonly unknown[] = []
   let welcomeBackend: DesktopWelcomeBackend | undefined
   const assertProductSender = (event: IpcMainInvokeEvent): BrowserWindow => {
@@ -500,27 +513,30 @@ async function main(): Promise<void> {
     () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' ? 'win32' : 'darwin',
     owner => isMandatory() || updateOverlays.input(owner).blocked)
   const backend = new DesktopBackendController((onFailure) => {
-    const hostInspectPort = developmentHostInspectPort(development)
+    const hostInspectPort = developmentHostInspectPort(development && !restrictExternalNetwork)
+    const launch = restrictExternalNetwork ? cpdHostLaunch(process.platform, resources.node) : undefined
     const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject,
       hostInspectPort, { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() }, onFailure,
       primaryRuntime,
-      resources, (next) => { platformView.setSession(next) }, (record) => {
-        operationJournal ??= new OperationJournal(join(app.getPath('userData'), 'plugin-operations'), {
+      resources, restrictExternalNetwork ? undefined : (next) => { platformView.setSession(next) }, (record) => {
+        operationJournal ??= new OperationJournal(join(shellData, 'plugin-operations'), {
           segmentBytes: 256 * 1024, recordBytes: 4096, queuedBytes: 64 * 1024,
         })
         operationJournal.enqueue(JSON.stringify(record))
-      })
+      }, launch)
     return {
       start: async () => {
         const ready = await host.start()
-        const cookie = await authenticateWebHost(ready.url)
+        if (restrictExternalNetwork && !isCpdHostUrl(ready.url)) throw new Error('CPD Desktop: Host returned a non-loopback URL')
+        const cookie = await (fetchHost === undefined ? authenticateWebHost(ready.url) : authenticateWebHost(ready.url, fetchHost))
         hostCookie = cookie
         hostUrl = ready.url
         void removeLegacyHostCookies(session.defaultSession.cookies, ready.url)
           .catch((error: unknown) => { console.error('desktop: legacy Host cookie cleanup failed', error) })
         if (ready.injections === undefined) throw new Error('Desktop Host did not provide boot injections')
         injections = ready.injections
-        welcomeBackend = connectDesktopWelcome(ready.url, cookie)
+        welcomeBackend = fetchHost === undefined ? connectDesktopWelcome(ready.url, cookie)
+          : connectDesktopWelcome(ready.url, cookie, fetchHost)
       },
       stop: async () => {
         try { await host.stop(requireCleanStop) }
@@ -620,15 +636,12 @@ async function main(): Promise<void> {
     return startup
   }
 
-  const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
-  const packagedChannel = desktopUpdateChannel(manifest)
-  const channelSettings = new DesktopUpdateSettings(app.getPath('userData'), packagedChannel)
-  const initialChannel = await channelSettings.load()
-  channelState = { channel: initialChannel.kind === 'ready' ? initialChannel.channel : null,
-    packagedChannel, changing: false,
-    ...(initialChannel.kind === 'error' ? { error: configurationFailure(initialChannel.error) } : {}) }
-  const updateChannel = initialChannel.kind === 'ready' ? initialChannel.channel : packagedChannel
-  const updates = new DesktopUpdateCoordinator(
+  let manifest: unknown
+  let packagedChannel: ReturnType<typeof desktopUpdateChannel>
+  let channelSettings: DesktopUpdateSettings
+  let updates: DesktopUpdateCoordinator
+  let updateSchedule: DesktopUpdateSchedule
+  const createUpdater = (Coordinator: typeof DesktopUpdateCoordinator, updateChannel: typeof packagedChannel) => new Coordinator(
     publishUpdate,
     async () => {
       await commandManager.idle()
@@ -684,8 +697,19 @@ async function main(): Promise<void> {
     undefined, undefined, undefined, undefined,
     updateChannel,
   )
-
-  if (initialChannel.kind === 'error') updates.suspendConfiguration(initialChannel.error.path)
+  if (updatesEnabled) {
+    manifest = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
+    packagedChannel = desktopUpdateChannel(manifest)
+    channelSettings = new DesktopUpdateSettings(app.getPath('userData'), packagedChannel)
+    const initialChannel = await channelSettings.load()
+    channelState = { channel: initialChannel.kind === 'ready' ? initialChannel.channel : null,
+      packagedChannel, changing: false,
+      ...(initialChannel.kind === 'error' ? { error: configurationFailure(initialChannel.error) } : {}) }
+    const { DesktopUpdateCoordinator } = await import('./update-coordinator.ts')
+    updates = createUpdater(DesktopUpdateCoordinator, initialChannel.kind === 'ready' ? initialChannel.channel : packagedChannel)
+    if (initialChannel.kind === 'error') updates.suspendConfiguration(initialChannel.error.path)
+    updateSchedule = new DesktopUpdateSchedule(updates, resolveDesktopUpdateScheduleConfig(process.env))
+  }
   const publishChannel = (state: DesktopChannelState): DesktopChannelState => {
     channelState = state
     for (const window of BrowserWindow.getAllWindows()) {
@@ -694,8 +718,6 @@ async function main(): Promise<void> {
     }
     return state
   }
-
-  const updateSchedule = new DesktopUpdateSchedule(updates, resolveDesktopUpdateScheduleConfig(process.env))
 
   const downloadUpdate = async (version: string, revision = updates.revision): Promise<DesktopUpdateState> => {
     updateJournal?.action('download-requested')
@@ -719,7 +741,7 @@ async function main(): Promise<void> {
   protocol.handle(SCHEME, (request) => {
     const url = new URL(request.url)
     // Shell-owned documents live in the application bundle and never pass through the Host.
-    if (url.hostname === 'shell') return serveWebDocument(request, join(app.getAppPath(),
+    if (url.hostname === 'shell' && !restrictExternalNetwork) return serveWebDocument(request, join(app.getAppPath(),
       url.pathname === '/design-platform.css' ? 'lib/welcome' : 'renderer'))
     if (url.hostname === 'app') {
       if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname.startsWith('/assets/')
@@ -729,14 +751,15 @@ async function main(): Promise<void> {
       if (backend.host === undefined || hostUrl === undefined || hostCookie === undefined) {
         return Promise.resolve(new Response(null, { status: 503 }))
       }
-      return forwardWebRequest(request, hostUrl, hostCookie)
+      return fetchHost === undefined ? forwardWebRequest(request, hostUrl, hostCookie)
+        : forwardWebRequest(request, hostUrl, hostCookie, fetchHost)
     }
     return Promise.resolve(new Response(null, { status: 404 }))
   })
 
   installDesktopDirectoryPicker(() => mainWindow)
   installMicrophonePermissions(session.defaultSession, () => mainWindow?.webContents)
-  const shortcuts = installDesktopShortcuts(() => mainWindow, app.getPath('userData'),
+  const shortcuts = installDesktopShortcuts(() => mainWindow, shellData,
     process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux', () => { refreshApplicationMenu() }, window => updateOverlays.input(window))
   app.on('will-quit', () => { shortcuts.dispose() })
 
@@ -756,16 +779,27 @@ async function main(): Promise<void> {
     reportFatal(new Error(message), 'web-boot')
   })
 
-  ipcMain.handle(DESKTOP_IPC.browserAcquire, (event, workspace: unknown) => {
-    assertProductSender(event)
-    return browserGuests.acquire(event.sender, workspace)
-  })
-  ipcMain.handle(DESKTOP_IPC.browserRelease, (event, lease: unknown) => {
-    assertProductSender(event)
-    return browserGuests.release(event.sender, lease)
-  })
+  if (browserGuests !== undefined) {
+    ipcMain.handle(DESKTOP_IPC.browserAcquire, (event, workspace: unknown) => {
+      assertProductSender(event)
+      return browserGuests.acquire(event.sender, workspace)
+    })
+    ipcMain.handle(DESKTOP_IPC.browserRelease, (event, lease: unknown) => {
+      assertProductSender(event)
+      return browserGuests.release(event.sender, lease)
+    })
+  }
 
+  if (restrictExternalNetwork) {
+    await session.defaultSession.setProxy({ mode: 'direct' })
+    session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+      const owner = mainWindow?.webContents.id
+      const currentHost = backend.host === undefined ? undefined : hostUrl
+      callback({ cancel: !isCpdRendererRequestAllowed(details.url, currentHost, owner !== undefined && details.webContentsId === owner) })
+    })
+  }
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['ws://127.0.0.1/*', 'wss://127.0.0.1/*'] }, (details, callback) => {
+    if (restrictExternalNetwork && backend.host === undefined) { callback({ cancel: true }); return }
     if (hostUrl === undefined || hostCookie === undefined || details.webContentsId !== mainWindow?.webContents.id) {
       callback({})
       return
@@ -784,21 +818,21 @@ async function main(): Promise<void> {
       || !event.senderFrame.url.startsWith('dsh-app://app/')) throw new Error('Rejected Platform command')
     return owner
   }
-  installFileActions(assertMainApplication, () => hostUrl)
-  ipcMain.on(PLATFORM_IPC.bootstrap, (event) => {
+  installFileActions(assertMainApplication, () => hostUrl, !restrictExternalNetwork)
+  if (!restrictExternalNetwork) ipcMain.on(PLATFORM_IPC.bootstrap, (event) => {
     try { event.returnValue = platformView.bootstrap(event) }
     catch { event.returnValue = null }
   })
-  ipcMain.handle(PLATFORM_IPC.open, (event, page: unknown, bounds: unknown) => {
+  if (!restrictExternalNetwork) ipcMain.handle(PLATFORM_IPC.open, (event, page: unknown, bounds: unknown) => {
     const owner = assertMainApplication(event)
     if (page !== 'usage' && page !== 'top-up') throw new Error('Invalid Platform page')
     return platformView.open(owner, page, platformBounds(bounds))
   })
-  ipcMain.handle(PLATFORM_IPC.bounds, (event, bounds: unknown) => {
+  if (!restrictExternalNetwork) ipcMain.handle(PLATFORM_IPC.bounds, (event, bounds: unknown) => {
     assertMainApplication(event)
     platformView.setBounds(platformBounds(bounds))
   })
-  ipcMain.handle(PLATFORM_IPC.close, (event) => { assertMainApplication(event); platformView.close() })
+  if (!restrictExternalNetwork) ipcMain.handle(PLATFORM_IPC.close, (event) => { assertMainApplication(event); platformView.close() })
   // Only the main window may synchronize its palette with the native material.
   ipcMain.on(DESKTOP_IPC.nativeThemeSet, (event, source: unknown) => {
     if (mainWindow === undefined || event.sender !== mainWindow.webContents
@@ -820,19 +854,19 @@ async function main(): Promise<void> {
     if (window === undefined || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
       || typeof next !== 'string') return
     const current = resolveDesktopStartupLocale(next, systemLanguages)
-    writeDesktopLocaleCache(app.getPath('userData'), current.id)
+    writeDesktopLocaleCache(shellData, current.id)
     if (current.id === locale.id) return
     locale = current
     platformView.notifyLocaleChanged()
     windowsLanguage = locale.id
     refreshApplicationMenu()
   })
-  ipcMain.handle(DESKTOP_IPC.updatesChannelGet, (event) => {
+  let channelRequests = 0
+  if (updatesEnabled) ipcMain.handle(DESKTOP_IPC.updatesChannelGet, (event) => {
     assertProductSender(event)
     return channelState
   })
-  let channelRequests = 0
-  ipcMain.handle(DESKTOP_IPC.updatesChannelSet, async (event, channel: unknown): Promise<DesktopChannelChangeResult> => {
+  const setUpdateChannel = async (event: IpcMainInvokeEvent, channel: unknown): Promise<DesktopChannelChangeResult> => {
     assertProductSender(event)
     if (!isDesktopUpdateChannel(channel)) throw new Error('desktop update: unsupported channel')
     if (channelState === undefined) throw new Error('desktop update: settings are not initialized')
@@ -856,20 +890,21 @@ async function main(): Promise<void> {
         ...(updates.configurationFailure === 'cleanup' ? { error: 'cleanup' as const } : {}) })
       return { kind: 'failed', state, reason: channelSaveFailure(error) }
     }
-  })
-  ipcMain.handle(DESKTOP_IPC.updatesStatus, (event) => {
+  }
+  if (updatesEnabled) ipcMain.handle(DESKTOP_IPC.updatesChannelSet, setUpdateChannel)
+  if (updatesEnabled) ipcMain.handle(DESKTOP_IPC.updatesStatus, (event) => {
     assertProductSender(event)
     return updatePresentation(updates.state)
   })
-  ipcMain.handle(DESKTOP_IPC.deviceInfo, (event) => {
+  if (!restrictExternalNetwork) ipcMain.handle(DESKTOP_IPC.deviceInfo, (event) => {
     assertProductSender(event)
     return readDeviceInfo()
   })
-  ipcMain.handle(DESKTOP_IPC.onboardingApiKey, async (event) => {
+  if (!restrictExternalNetwork) ipcMain.handle(DESKTOP_IPC.onboardingApiKey, async (event) => {
     assertProductSender(event)
     return (await readWelcomeState()).hasApiKey
   })
-  ipcMain.on(DESKTOP_IPC.onboardingActive, (event, active: unknown) => {
+  if (!restrictExternalNetwork) ipcMain.on(DESKTOP_IPC.onboardingActive, (event, active: unknown) => {
     const window = mainWindow
     if (window === undefined || window.isDestroyed() || event.sender !== window.webContents
       || event.senderFrame !== window.webContents.mainFrame
@@ -880,7 +915,7 @@ async function main(): Promise<void> {
       if (width < 960) window.setSize(960, height)
     }
   })
-  ipcMain.handle(DESKTOP_IPC.updatesOpen, async (event) => {
+  if (updatesEnabled) ipcMain.handle(DESKTOP_IPC.updatesOpen, async (event) => {
     assertProductSender(event)
     await openUpdatePrompt()
   })
@@ -1028,7 +1063,7 @@ async function main(): Promise<void> {
     void authenticatePolicy().catch((error: unknown) => { console.error(error) })
   }
   const queuePolicyAuthentication = (): void => {
-    if (!desktopSettings.updates.allowTestAuthPopupWindow) return
+    if (desktopSettings?.updates.allowTestAuthPopupWindow !== true) return
     if (authenticationOperation !== undefined) {
       policyAuth?.focus(); updateDialog.focus()
       return
@@ -1037,7 +1072,7 @@ async function main(): Promise<void> {
     flushQueuedPolicyAuthentication()
   }
   const runPolicyAuthentication = async () => {
-    if (!desktopSettings.updates.allowTestAuthPopupWindow
+    if (desktopSettings?.updates.allowTestAuthPopupWindow !== true
       || policyAuth === undefined || mandatoryPolicy === undefined || quitting) return undefined
     const parent = mandatoryUI?.confirmationWindow ?? currentDialogWindow()
     if (parent === undefined) return undefined
@@ -1060,7 +1095,7 @@ async function main(): Promise<void> {
   const checkPolicyManually = async (authentication: 'immediate' | 'deferred' = 'immediate') => {
     if (authenticationOperation !== undefined) return authenticatePolicy()
     const policy = await mandatoryPolicy?.check('manual', true)
-    if (policy?.error !== 'authentication-required' || !desktopSettings.updates.allowTestAuthPopupWindow) return policy
+    if (policy?.error !== 'authentication-required' || desktopSettings?.updates.allowTestAuthPopupWindow !== true) return policy
     if (authentication === 'immediate') return authenticatePolicy()
     queuePolicyAuthentication()
     return policy
@@ -1070,12 +1105,14 @@ async function main(): Promise<void> {
     if (!quitting) void mandatoryPolicy?.check('foreground-or-resume').catch((error: unknown) => { console.error(error) })
     if (!quitting) void updateSchedule.check().catch((error: unknown) => { console.error(error) })
   }
-  powerMonitor.on('resume', automaticCheck)
-  app.on('will-quit', () => {
-    updateSchedule.dispose()
-    powerMonitor.off('resume', automaticCheck)
-    updates.dispose()
-  })
+  if (updatesEnabled) {
+    powerMonitor.on('resume', automaticCheck)
+    app.on('will-quit', () => {
+      updateSchedule.dispose()
+      powerMonitor.off('resume', automaticCheck)
+      updates.dispose()
+    })
+  }
 
   const applicationIconPath = development
     ? join(app.getAppPath(), 'resources', process.platform === 'darwin' ? 'cpd-icon.png' : 'icon-windows.png')
@@ -1132,8 +1169,8 @@ async function main(): Promise<void> {
         click: () => { void showAbout().catch((error: unknown) => { console.error(error) }) } }
       : { label: currentDesktopLocale().messages.aboutMenu, role: 'about' },
     { type: 'separator' },
-    { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } },
-    ...process.platform === 'darwin' || process.platform === 'win32'
+    ...updatesEnabled ? [{ label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } }] : [],
+    ...!restrictExternalNetwork && (process.platform === 'darwin' || process.platform === 'win32')
       ? [{ label: currentDesktopLocale().messages.cliCommandMenu, click: () => { void commandManager.show() } }] : [],
     { type: 'separator' },
     ...development ? [
@@ -1144,7 +1181,7 @@ async function main(): Promise<void> {
         quitWithoutConfirmation()
       } },
     ] : [],
-    { role: 'toggleDevTools', label: currentDesktopLocale().messages.toggleDevToolsMenu },
+    ...restrictExternalNetwork ? [] : [{ role: 'toggleDevTools' as const, label: currentDesktopLocale().messages.toggleDevToolsMenu }],
     { type: 'separator' },
     ...hideCommands,
     { role: 'quit', ...(darwin ? { label: currentDesktopLocale().messages.quitApplication }
@@ -1157,9 +1194,9 @@ async function main(): Promise<void> {
   ]
   const refreshApplicationMenu = (): void => {
     Menu.setApplicationMenu(Menu.buildFromTemplate(process.platform === 'win32'
-      ? windowsDevToolsShortcuts : [{
+      ? restrictExternalNetwork ? [] : windowsDevToolsShortcuts : [{
         label: darwin ? currentDesktopLocale().messages.aboutProduct : currentDesktopLocale().messages.application,
-        submenu: [...applicationItems(), devToolsF12Shortcut],
+        submenu: restrictExternalNetwork ? applicationItems() : [...applicationItems(), devToolsF12Shortcut],
       }, ...platformMenus()]))
     tray?.relabel()
   }
@@ -1246,9 +1283,9 @@ async function main(): Promise<void> {
   const createMainWindow = (): BrowserWindow => {
     const window = createWindow(appPreload, false, true)
     mainWindow = window
-    browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
+    browserGuests?.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
-    window.on('focus', automaticCheck)
+    if (updatesEnabled) window.on('focus', automaticCheck)
     // Closing hides: the page and the Host keep running, and the next show resumes the same document.
     window.on('close', (event) => {
       if (quitting || shellInstallerOwnsQuit || sessionEnding) return
@@ -1304,7 +1341,7 @@ async function main(): Promise<void> {
       window.moveTop()
       window.focus()
     }
-    if (development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
+    if (!restrictExternalNetwork && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
       window.webContents.openDevTools({ mode: 'detach' })
     }
   }
@@ -1315,7 +1352,7 @@ async function main(): Promise<void> {
     if (isQuitting() || backend.state.phase !== 'ready') return
     nativeTheme.themeSource = state.themePreference
     locale = resolveDesktopStartupLocale(state.localePreference, systemLanguages)
-    writeDesktopLocaleCache(app.getPath('userData'), locale.id)
+    writeDesktopLocaleCache(shellData, locale.id)
     windowsLanguage = locale.id
     refreshApplicationMenu()
     await enterWorkspace()
@@ -1335,7 +1372,7 @@ async function main(): Promise<void> {
     window.focus()
   }
 
-  if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') app.setAsDefaultProtocolClient('dsh')
+  if (!restrictExternalNetwork && (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1')) app.setAsDefaultProtocolClient('dsh')
   app.on('open-url', (event, url) => {
     event.preventDefault()
     if (url === 'dsh://open' || url === 'dsh://open/') focusPrimaryWindow()
@@ -1356,7 +1393,7 @@ async function main(): Promise<void> {
     backgroundNotice?.dispose()
     tray?.dispose()
     if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
-    updateSchedule.dispose()
+    if (updatesEnabled) updateSchedule.dispose()
     updateDialog.dispose()
     mandatoryUI?.dispose()
     void Promise.all([stopOperationReports(), Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()),
@@ -1392,12 +1429,14 @@ async function main(): Promise<void> {
   })
 
   mainWindow = createMainWindow()
-  if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
-  const developmentPolicy = app.isPackaged ? undefined : process.env.DSH_DESKTOP_MANDATORY_UPDATE_CONFIG
-  const policyInput: unknown = app.isPackaged
-    ? ('dshMandatoryUpdatePolicy' in manifest ? manifest.dshMandatoryUpdatePolicy : undefined)
-    : developmentPolicy === undefined ? undefined : JSON.parse(developmentPolicy) as unknown
-  const policyConfig = resolveDesktopPolicyConfig(policyInput, !app.isPackaged)
+  const policyConfig = !updatesEnabled ? undefined : (() => {
+    if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
+    const developmentPolicy = app.isPackaged ? undefined : process.env.DSH_DESKTOP_MANDATORY_UPDATE_CONFIG
+    const policyInput: unknown = app.isPackaged
+      ? ('dshMandatoryUpdatePolicy' in manifest ? manifest.dshMandatoryUpdatePolicy : undefined)
+      : developmentPolicy === undefined ? undefined : JSON.parse(developmentPolicy) as unknown
+    return resolveDesktopPolicyConfig(policyInput, !app.isPackaged)
+  })()
   if (policyConfig !== undefined) {
     if (policyConfig.authentication === 'feishu-test') {
       policyAuth = new DesktopPolicyTestAuth(policyConfig.origin, policyConfig.allowedAuthOrigins, locale,
@@ -1436,18 +1475,26 @@ async function main(): Promise<void> {
       if (app.isPackaged && state.error === 'authentication-required' && !isQuitting()) queuePolicyAuthentication()
     }).catch((error: unknown) => { console.error(error) })
   }
-  automaticCheck()
+  if (updatesEnabled) automaticCheck()
   await reconcileBackend().catch(() => undefined)
   // Window lifecycle callbacks run while backend startup is pending.
   if (isQuitting()) return
   const window = currentMainWindow()
-  if (window !== undefined && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
+  if (window !== undefined && !restrictExternalNetwork && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
     window.webContents.openDevTools({ mode: 'detach' })
   }
-  publishUpdate(updateState)
+  if (updatesEnabled) publishUpdate(updateState)
 }
 
 const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
+
+if (ownsDesktopInstance && isolatedData !== undefined) {
+  mkdirSync(isolatedData.session, { recursive: true, mode: 0o700 })
+  app.setPath('sessionData', isolatedData.session)
+  app.commandLine.appendSwitch('disable-background-networking')
+  app.commandLine.appendSwitch('no-pings')
+  app.commandLine.appendSwitch('disable-dns-prefetch')
+}
 
 if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
   const message = error instanceof Error ? error.message : String(error)
