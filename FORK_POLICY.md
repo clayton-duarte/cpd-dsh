@@ -25,6 +25,8 @@ The macOS Desktop shell launches its private Host through the system Seatbelt to
 
 Company IT must qualify inbound and outbound traffic for the packaged Electron main process, Chromium and native helpers from first process launch, including DNS, WebRTC, process delegation to already-running services, localhost relays and file-sync or URL-handler handoffs. Verify with independent deny-by-default enforcement and monitoring plus positive loopback and negative synthetic TCP, UDP, DNS, redirect, subprocess and startup cases. Do not infer coverage from a domain blocklist, disabled UI, or the absence of a feed manifest. Also verify installed-package ancestry and behavior of embedded first- and third-party native artifacts. Build-time dependency downloads, the directly invoked bundled `dsh` CLI, other profiles, browsers and processes that run outside the desktop Host sandbox, and GitHub release retrieval by an operator are not governed by the Desktop application controls.
 
+For offline builds, pre-stage approved build inputs. Desktop runtime preparation verifies the cached Electron archive against the SHA-256 checksums shipped with the locked Electron package. An empty or incomplete cache still prevents packaging under outbound denial.
+
 ## Updating from upstream
 
 1. Integrate the upstream release on a dedicated branch. Review changes to the composition rows, shell startup, branding slots, and active workflows against the table above.
