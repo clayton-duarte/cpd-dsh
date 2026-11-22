@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join, relative, resolve } from 'node:path'
+import { delimiter, isAbsolute, join, relative, resolve } from 'node:path'
 import { desktopNodeEnvironment } from '../src/node-environment.ts'
 import { createRuntimeProjectMetadata } from '../src/project-manager.ts'
 import { DESKTOP_HOST_PROTOCOL_VERSION } from '../src/host-protocol.ts'
@@ -46,6 +46,7 @@ const PNPM_BUILD_STATE = BUILD_PATHS.dshPnpm
 const PACKAGE_SET_ROOT = BUILD_PATHS.packageSet
 const NODE = join(BUILD_PATHS.electron, process.platform === 'win32' ? 'electron.exe' : 'Electron.app/Contents/MacOS/Electron')
 const PNPM = join(RUNTIME_ROOT, 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs')
+const OFFLINE_PNPM_CACHE = process.env.DSH_DESKTOP_OFFLINE_PNPM_CACHE
 
 function manifestVersion(path: string, subject: string): string {
   const manifest = JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown }
@@ -88,6 +89,7 @@ function runPnpm(args: readonly string[]): Promise<void> {
       '--config.enable-global-virtual-store=false',
       `--config.userconfig=${userConfig}`,
       command,
+      ...(OFFLINE_PNPM_CACHE === undefined ? [] : ['--offline', `--cache-dir=${OFFLINE_PNPM_CACHE}`]),
       ...commandArgs,
     ], {
       cwd: BUILD_ROOT,
@@ -116,6 +118,9 @@ function runPnpm(args: readonly string[]): Promise<void> {
 
 async function main(): Promise<void> {
   try {
+    if (OFFLINE_PNPM_CACHE !== undefined && (!isAbsolute(OFFLINE_PNPM_CACHE) || process.env.DSH_DESKTOP_UNSIGNED !== '1')) {
+      throw new Error('desktop runtime: DSH_DESKTOP_OFFLINE_PNPM_CACHE requires an absolute cache path and unsigned packaging')
+    }
     console.log(`desktop runtime: pnpm store ${STORE_ROOT}`)
     await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'runtime:reset', async () => {
       rmSync(DSH_OUTPUT_ROOT, { recursive: true, force: true })
